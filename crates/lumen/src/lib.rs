@@ -144,6 +144,10 @@ pub struct Engine {
     // Suspended coroutines retain an interpreter pointer across eval calls.
     // Keep the allocation stable even when a caller moves its Engine.
     interp: Box<Interp>,
+    // Test seam: (checkpoint entries, event-loop runs). Distinguishes a
+    // checkpoint skipped after termination from one entered without fuel.
+    checkpoint_calls: u64,
+    checkpoint_runs: u64,
 }
 
 impl Drop for Engine {
@@ -167,6 +171,8 @@ impl Engine {
         value::Props::reserve_builtin_shapes();
         Engine {
             interp: Box::new(Interp::new()),
+            checkpoint_calls: 0,
+            checkpoint_runs: 0,
         }
     }
 
@@ -222,9 +228,19 @@ impl Engine {
     /// via `terminated()` instead. Centralized so no entry point (eval,
     /// snapshot variants, module) can forget the termination guard.
     fn post_entry_checkpoint(&mut self) {
+        self.checkpoint_calls += 1;
         if self.interp.terminated.is_none() {
+            self.checkpoint_runs += 1;
             self.interp.run_agent_event_loop();
         }
+    }
+
+    /// Test seam: `(checkpoint entries, event-loop runs)` since engine
+    /// creation. After termination entries increase but runs must not;
+    /// an ordinary entry increases both (positive control).
+    #[doc(hidden)]
+    pub fn checkpoint_stats_for_test(&self) -> (u64, u64) {
+        (self.checkpoint_calls, self.checkpoint_runs)
     }
 
     /// Arm (or clear, with `None`) the bounded-execution fuel budget. One unit

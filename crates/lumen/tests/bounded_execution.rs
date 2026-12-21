@@ -112,8 +112,14 @@ fn snapshot_checkpoint_skipped_after_termination() {
     )
     .unwrap();
     e.set_fuel(Some(100_000));
+    let before = e.checkpoint_stats_for_test();
     let _c = e.eval_snapshot(&blob, false).unwrap();
     assert_eq!(terminated(&e), Termination::FuelExhausted);
+    // Direct seam: checkpoint was entered but event loop did not run —
+    // distinguishes skipped-after-termination from entered-without-fuel.
+    let after = e.checkpoint_stats_for_test();
+    assert_eq!(after.0, before.0 + 1, "checkpoint entered");
+    assert_eq!(after.1, before.1, "event loop skipped after termination");
     e.set_fuel(None);
     match e.eval("globalThis.jobRan", false).unwrap() {
         Completion::Value(v) => assert_eq!(v, "0", "queued job must not run after termination"),
@@ -125,6 +131,7 @@ fn snapshot_checkpoint_skipped_after_termination() {
 fn module_checkpoint_skipped_after_termination() {
     let mut e = Engine::new();
     e.set_fuel(Some(100_000));
+    let before = e.checkpoint_stats_for_test();
     let _c = e
         .eval_module(
             "globalThis.jobRan = 0; Promise.resolve().then(() => { globalThis.jobRan = 1; }); while (true) {}",
@@ -133,10 +140,40 @@ fn module_checkpoint_skipped_after_termination() {
         )
         .unwrap();
     assert_eq!(terminated(&e), Termination::FuelExhausted);
+    let after = e.checkpoint_stats_for_test();
+    assert_eq!(after.0, before.0 + 1, "checkpoint entered");
+    assert_eq!(after.1, before.1, "event loop skipped after termination");
     e.set_fuel(None);
     match e.eval("globalThis.jobRan", false).unwrap() {
         Completion::Value(v) => assert_eq!(v, "0", "queued job must not run after termination"),
         _ => panic!("next script must run after clearing fuel"),
+    }
+}
+
+#[test]
+fn checkpoint_positive_control_non_terminated_entries_run_jobs() {
+    // Positive control: ordinary (non-terminated) snapshot + module entries
+    // enter the checkpoint AND run the event loop, so queued jobs execute.
+    let mut e = Engine::new();
+    let blob = lumen::compile_snapshot(
+        "globalThis.snapJob = 0; Promise.resolve().then(() => { globalThis.snapJob = 1; });",
+    )
+    .unwrap();
+    let before = e.checkpoint_stats_for_test();
+    e.eval_snapshot(&blob, false).unwrap();
+    let after_snap = e.checkpoint_stats_for_test();
+    assert_eq!(after_snap, (before.0 + 1, before.1 + 1));
+    e.eval_module(
+        "globalThis.modJob = 0; Promise.resolve().then(() => { globalThis.modJob = 1; });",
+        "control",
+        |_, _| None,
+    )
+    .unwrap();
+    let after_mod = e.checkpoint_stats_for_test();
+    assert_eq!(after_mod, (after_snap.0 + 1, after_snap.1 + 1));
+    match e.eval("globalThis.snapJob + ',' + globalThis.modJob", false).unwrap() {
+        Completion::Value(v) => assert_eq!(v, "1,1", "queued jobs run on ordinary entry"),
+        _ => panic!("control eval must complete"),
     }
 }
 
