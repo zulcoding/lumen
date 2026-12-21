@@ -124,7 +124,9 @@ pub struct ParseError {
     pub at_eof: bool,
 }
 
-/// The outcome of evaluating a script.
+/// The outcome of evaluating a script. Bounded-execution termination is NOT a
+/// variant here (adding one would break every embedder match); it is reported
+/// via [`Engine::terminated`], checked after each entry point.
 pub enum Completion {
     /// Ran to completion; the last statement value rendered to a string (best-effort).
     Value(String),
@@ -133,12 +135,24 @@ pub enum Completion {
     Throw { name: String, message: String },
 }
 
+/// Why bounded execution stopped (see [`Engine::set_fuel`]).
+pub use interpreter::Termination;
+
 /// A JavaScript engine instance: one realm (global object + intrinsics) that persists across
 /// [`eval`](Engine::eval) calls.
 pub struct Engine {
     // Suspended coroutines retain an interpreter pointer across eval calls.
     // Keep the allocation stable even when a caller moves its Engine.
     interp: Box<Interp>,
+}
+
+impl Drop for Engine {
+    fn drop(&mut self) {
+        // Reclaim reference cycles below the auto-collect trigger instead of
+        // leaking them until process exit. Allocator RSS retention is separate:
+        // freed objects may not return pages to the OS.
+        self.interp.collect_garbage_for_host();
+    }
 }
 
 impl Default for Engine {
@@ -194,12 +208,65 @@ impl Engine {
         );
         self.interp.strict = strict || directive_strict;
         let result = self.interp.run_program(&body);
-        // Run queued promise reactions (the microtask checkpoint after the script).
-        self.interp.run_agent_event_loop();
+        if self.interp.terminated.is_none() {
+            // Run queued promise reactions (the microtask checkpoint after the
+            // script). Skipped after termination: jobs are JS too and would
+            // run past the bound. Host reads the outcome via `terminated()`.
+            self.interp.run_agent_event_loop();
+        }
         match result {
             Ok(v) => Ok(Completion::Value(self.render(&v))),
             Err(thrown) => Ok(self.describe_throw(thrown)),
         }
+    }
+
+    /// Arm (or clear, with `None`) the bounded-execution fuel budget. One unit
+    /// is charged per tree-walker statement/expression node and per 1024
+    /// bytecode-VM dispatches; nested entry points (host callbacks, promise
+    /// jobs, generators) draw from the same budget with no per-entry reset.
+    /// While armed, the JIT tier is capped off (machine code has no cadence
+    /// checks) — bytecode/tree-walker only. Exhaustion stops execution with
+    /// `terminated()`, uncatchable by JS `try/catch/finally`.
+    /// Setting fuel clears any previous termination record.
+    pub fn set_fuel(&mut self, fuel: Option<u64>) {
+        self.interp.fuel = fuel;
+        self.interp.terminated = None;
+    }
+
+    /// Whether the last entry point was stopped by bounded execution, and why.
+    /// Check after every `eval`/callback/job drain: termination is a host
+    /// outcome, never a JS throw, so the `Completion` alone does not show it
+    /// (a terminated script surfaces as an empty/undefined completion).
+    pub fn terminated(&self) -> Option<Termination> {
+        self.interp.terminated
+    }
+
+    /// Remaining fuel, if bounded execution is armed.
+    pub fn fuel_remaining(&self) -> Option<u64> {
+        self.interp.fuel
+    }
+
+    /// A handle the host can set from any thread to interrupt running JS at the
+    /// next cadence check (every tree-walker node / 1024 VM dispatches). The
+    /// flag is sticky: clear it before re-entering, or execution terminates
+    /// again immediately. Clearing also resets the termination record.
+    pub fn interrupt_handle(&self) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
+        self.interp.interrupt.clone()
+    }
+
+    /// Clear a pending interrupt and the termination record.
+    pub fn clear_interrupt(&mut self) {
+        self.interp
+            .interrupt
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+        self.interp.terminated = None;
+    }
+
+    /// Run the cycle collector now; returns reclaimed heap objects. Hosts that
+    /// recycle engines/realms should call this (or rely on collect-on-drop)
+    /// instead of leaking reference cycles below the auto-collect trigger.
+    pub fn collect_garbage(&mut self) -> i64 {
+        self.interp.collect_garbage_for_host()
     }
 
     /// Like [`eval`](Engine::eval), but the script body comes from a precompiled snapshot blob

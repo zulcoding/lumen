@@ -581,6 +581,18 @@ pub enum Abrupt {
     /// (`Value::Empty` when none), per the spec's UpdateEmpty bookkeeping.
     Break(Option<String>, Value),
     Continue(Option<String>, Value),
+    /// Host bounded-execution termination (fuel exhausted or interrupt requested).
+    /// Deliberately NOT a `Throw`: JS `try/catch` must never observe or swallow it,
+    /// and `finally` blocks do not run for it (see `exec_try`). It unwinds to the
+    /// host entry point, which reports it as a distinct outcome.
+    Terminated(Termination),
+}
+
+/// Why bounded execution stopped. A host outcome, never a JS value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Termination {
+    FuelExhausted,
+    Interrupted,
 }
 
 pub type Completion = Result<Value, Abrupt>;
@@ -1048,6 +1060,23 @@ pub struct Interp {
     /// Live interpreter recursion depth (expression eval + calls). Bounded by [`MAX_EVAL_DEPTH`]
     /// so runaway recursion throws a RangeError instead of overflowing the native stack.
     pub(crate) depth: u32,
+    /// Bounded-execution budget: remaining fuel units, `None` = unbounded (default).
+    /// One unit is charged per bytecode-VM dispatch batch and per tree-walker
+    /// statement; see [`Interp::charge_fuel`]. Owned by the host via
+    /// `Engine::set_fuel`; nested entry points (callbacks, jobs, generators)
+    /// draw from the same budget — there is no per-entry reset.
+    pub(crate) fuel: Option<u64>,
+    /// Host interrupt flag, settable from another thread via
+    /// `Engine::interrupt_handle`. Checked at the same cadence as fuel.
+    pub(crate) interrupt: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Cadence counter so the atomic load / budget check runs every 1024
+    /// charged units instead of on every dispatch.
+    pub(crate) fuel_tick: u32,
+    /// Sticky record of the last bounded-execution termination, so host entry
+    /// points whose error channel is a JS `Value` (run_program, jobs) still
+    /// surface termination distinctly instead of swallowing it. Cleared by
+    /// `Engine::set_fuel` / interrupt clear.
+    pub(crate) terminated: Option<Termination>,
     /// Per-class metadata (instance fields + whether the class extends another), keyed by the
     /// constructor object's pointer (`Rc::as_ptr(..) as usize`). Lets `construct`/`super` run field
     /// initializers without attaching engine data to the `Object` itself.
@@ -1673,6 +1702,10 @@ impl Interp {
             console: Vec::new(),
             strict: false,
             depth: 0,
+            fuel: None,
+            interrupt: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            fuel_tick: 0,
+            terminated: None,
             class_info: Default::default(),
             eval_fn: None,
             eval_realm_fns: Default::default(),
@@ -2186,6 +2219,38 @@ impl Interp {
         let before = crate::value::live_objects();
         self.gc_collect();
         before.saturating_sub(crate::value::live_objects())
+    }
+
+    /// Charge `units` of work against the bounded-execution budget and poll the
+    /// host interrupt flag. A no-op (one predictable branch) when unbounded and
+    /// not interrupted. Returns `Abrupt::Terminated` — uncatchable by JS — when
+    /// the budget is exhausted or an interrupt is pending. The interrupt flag is
+    /// sticky until the host clears it, so re-entry after termination terminates
+    /// again immediately instead of resuming unbounded.
+    pub(crate) fn charge_fuel(&mut self, units: u64) -> Result<(), Abrupt> {
+        if self.fuel.is_none() && !self.interrupt.load(std::sync::atomic::Ordering::Relaxed) {
+            return Ok(());
+        }
+        if self.interrupt.load(std::sync::atomic::Ordering::Relaxed) {
+            self.terminated = Some(Termination::Interrupted);
+            return Err(Abrupt::Terminated(Termination::Interrupted));
+        }
+        if let Some(f) = &mut self.fuel {
+            if *f < units {
+                *f = 0;
+                self.terminated = Some(Termination::FuelExhausted);
+                return Err(Abrupt::Terminated(Termination::FuelExhausted));
+            }
+            *f -= units;
+        }
+        Ok(())
+    }
+
+    /// Whether bounded execution is armed (fuel set or interrupt pending). While
+    /// armed the JIT tier must not run: machine code has no fuel/interrupt
+    /// cadence checks, so tier selection caps at bytecode (see call sites).
+    pub(crate) fn bounded(&self) -> bool {
+        self.fuel.is_some() || self.interrupt.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Current number of heap objects tracked by the engine.
@@ -5846,7 +5911,11 @@ impl Interp {
         args: &[Value],
         is_construct: bool,
     ) -> Result<Value, Abrupt> {
-        if !is_construct && self.tier == crate::bytecode::Tier::Jit && chunk.jit.get().is_none() {
+        if !is_construct
+            && self.tier == crate::bytecode::Tier::Jit
+            && !self.bounded()
+            && chunk.jit.get().is_none()
+        {
             if let Some(result) = chunk.try_text(self, closure, args) {
                 return Ok(result);
             }
@@ -5862,7 +5931,9 @@ impl Interp {
         // Machine-code tier: compile once (None = unsupported — async or platform), then run the
         // JIT body; otherwise the bytecode VM.
         let mut jit_code = None;
-        if matches!(self.tier, crate::bytecode::Tier::Jit) {
+        // Bounded execution caps at the bytecode VM: JIT machine code has no
+        // fuel/interrupt cadence checks (Phase-2 backedge poll would lift this).
+        if matches!(self.tier, crate::bytecode::Tier::Jit) && !self.bounded() {
             if chunk.jit.get().is_none() {
                 let layout = *self
                     .jit_layout
@@ -7146,7 +7217,7 @@ impl Interp {
     }
 
     pub(crate) fn call_unary_map_arrow(&mut self, cb: &Value, value: Value) -> Completion {
-        if self.tier != crate::bytecode::Tier::Jit || !cfg!(lumen_jit) {
+        if self.tier != crate::bytecode::Tier::Jit || self.bounded() || !cfg!(lumen_jit) {
             return self.call(cb.clone(), Value::Undefined, &[value]);
         }
         let mut arg = std::mem::ManuallyDrop::new(value);
@@ -7179,6 +7250,10 @@ impl Interp {
             &RefCell<crate::fasthash::FastMap<usize, std::rc::Weak<RefCell<crate::value::Object>>>>,
         )>,
     ) -> Option<Result<Value, Abrupt>> {
+        // Bounded execution: never enter JIT machine code (no cadence checks).
+        if self.bounded() {
+            return None;
+        }
         // Callable proxies (even revoked ones) have a native placeholder, never
         // Callable::User. An unrelated proxy cannot change this callee's identity.
         let Value::Obj(o) = callee else { return None };
@@ -7468,7 +7543,7 @@ impl Interp {
             }
             if let Some(Some(chunk)) = func.code2.get().or_else(|| func.code.get()) {
                 #[cfg(lumen_jit)]
-                if self.tier == crate::bytecode::Tier::Jit && !is_construct {
+                if self.tier == crate::bytecode::Tier::Jit && !self.bounded() && !is_construct {
                     if let Some(value) = chunk.aot_native.as_ref().and_then(|code| code.run(args)) {
                         return Ok(value);
                     }
@@ -8833,6 +8908,10 @@ impl Interp {
                     }
                 }
                 Err(Abrupt::Throw(v)) => return Err(v),
+                Err(Abrupt::Terminated(t)) => {
+                    self.terminated = Some(t);
+                    return Err(Value::Undefined);
+                }
                 Err(_) => return Ok(last), // stray break/continue/return at top level: stop
             }
         }

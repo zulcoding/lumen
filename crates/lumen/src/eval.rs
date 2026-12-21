@@ -26,6 +26,9 @@ macro_rules! operations {
 
         impl Interp {
             pub(crate) fn $run(&mut $this, node: &$node, $env: &Env) -> Completion {
+                // Bounded execution cadence for the tree-walker: one fuel unit
+                // per statement/expression node, interrupt polled per node.
+                $this.charge_fuel(1)?;
                 if let Some(program) = &$this.linked_program {
                     if let Some(&code) = program.$table.get(&std::ptr::from_ref(node)) {
                         return code($this, node, $env);
@@ -2098,6 +2101,11 @@ impl Interp {
             }
             other => other,
         };
+        // Host termination skips finally: running more JS after fuel/interrupt
+        // would defeat the bound (and could itself loop forever).
+        if matches!(after_catch, Err(Abrupt::Terminated(_))) {
+            return after_catch;
+        }
         if let Some(fin) = finalizer {
             // An abrupt completion in `finally` overrides the try/catch completion; its normal
             // value is discarded (the try/catch completion stands). A pending tail call from the
