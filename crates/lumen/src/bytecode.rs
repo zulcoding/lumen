@@ -5282,6 +5282,13 @@ fn run_vm(
         };
     }
     loop {
+        // Bounded execution: charge 1024 fuel units per 1024 dispatched ops
+        // (real work counter, not pc-derived) and poll the host interrupt flag.
+        // Termination is Abrupt::Terminated, which drive_vm does not catch.
+        i.fuel_tick = i.fuel_tick.wrapping_add(1);
+        if i.fuel_tick & 1023 == 0 {
+            i.charge_fuel(1024)?;
+        }
         chunk.record_inline_location(i, *pc, slots);
         let op = chunk.ops[*pc];
         *pc += 1;

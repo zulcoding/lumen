@@ -34,6 +34,11 @@ impl Interp {
         args: *mut Value,
         argc: usize,
     ) -> Option<Result<Value, Abrupt>> {
+        // Bounded execution: never enter JIT machine code (no cadence checks);
+        // the caller falls back to the generic bytecode/tree-walker path.
+        if self.bounded() {
+            return None;
+        }
         let Value::Obj(o) = callee else { return None };
         let site = caller.call_site(site_index);
         let key = Rc::as_ptr(o) as usize;
