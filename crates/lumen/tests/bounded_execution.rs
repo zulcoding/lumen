@@ -102,6 +102,45 @@ fn unbounded_by_default_and_budget_observable() {
 }
 
 #[test]
+fn snapshot_checkpoint_skipped_after_termination() {
+    // Deterministic host checkpoint: the snapshot body queues a microtask
+    // that would set a flag, then spins. Fuel terminates the body, so the
+    // post-entry checkpoint must not run the queued job (same guard as eval).
+    let mut e = Engine::new();
+    let blob = lumen::compile_snapshot(
+        "globalThis.jobRan = 0; Promise.resolve().then(() => { globalThis.jobRan = 1; }); while (true) {}",
+    )
+    .unwrap();
+    e.set_fuel(Some(100_000));
+    let _c = e.eval_snapshot(&blob, false).unwrap();
+    assert_eq!(terminated(&e), Termination::FuelExhausted);
+    e.set_fuel(None);
+    match e.eval("globalThis.jobRan", false).unwrap() {
+        Completion::Value(v) => assert_eq!(v, "0", "queued job must not run after termination"),
+        _ => panic!("next script must run after clearing fuel"),
+    }
+}
+
+#[test]
+fn module_checkpoint_skipped_after_termination() {
+    let mut e = Engine::new();
+    e.set_fuel(Some(100_000));
+    let _c = e
+        .eval_module(
+            "globalThis.jobRan = 0; Promise.resolve().then(() => { globalThis.jobRan = 1; }); while (true) {}",
+            "entry",
+            |_, _| None,
+        )
+        .unwrap();
+    assert_eq!(terminated(&e), Termination::FuelExhausted);
+    e.set_fuel(None);
+    match e.eval("globalThis.jobRan", false).unwrap() {
+        Completion::Value(v) => assert_eq!(v, "0", "queued job must not run after termination"),
+        _ => panic!("next script must run after clearing fuel"),
+    }
+}
+
+#[test]
 fn collect_garbage_reclaims_cycles() {
     let mut e = Engine::new();
     e.eval(

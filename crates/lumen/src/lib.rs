@@ -208,15 +208,22 @@ impl Engine {
         );
         self.interp.strict = strict || directive_strict;
         let result = self.interp.run_program(&body);
-        if self.interp.terminated.is_none() {
-            // Run queued promise reactions (the microtask checkpoint after the
-            // script). Skipped after termination: jobs are JS too and would
-            // run past the bound. Host reads the outcome via `terminated()`.
-            self.interp.run_agent_event_loop();
-        }
+        self.post_entry_checkpoint();
         match result {
             Ok(v) => Ok(Completion::Value(self.render(&v))),
             Err(thrown) => Ok(self.describe_throw(thrown)),
+        }
+    }
+
+    /// The single post-entry checkpoint every public entry point runs after
+    /// its script/module/snapshot body: queued promise reactions and the
+    /// agent event loop. Skipped after bounded-execution termination — jobs
+    /// are JS too and would run past the bound; the host reads the outcome
+    /// via `terminated()` instead. Centralized so no entry point (eval,
+    /// snapshot variants, module) can forget the termination guard.
+    fn post_entry_checkpoint(&mut self) {
+        if self.interp.terminated.is_none() {
+            self.interp.run_agent_event_loop();
         }
     }
 
@@ -318,7 +325,7 @@ impl Engine {
         );
         self.interp.strict = strict || directive_strict;
         let result = self.interp.run_program(&body);
-        self.interp.run_agent_event_loop();
+        self.post_entry_checkpoint();
         match result {
             Ok(v) => Ok(Completion::Value(self.render(&v))),
             Err(thrown) => Ok(self.describe_throw(thrown)),
@@ -375,7 +382,7 @@ impl Engine {
     ) -> Result<Completion, ParseError> {
         self.interp.module_loader = Some(std::rc::Rc::new(loader));
         let result = self.interp.load_module(key, src);
-        self.interp.run_agent_event_loop();
+        self.post_entry_checkpoint();
         Ok(match result {
             Ok(_) => Completion::Value(String::new()),
             Err(a) => self.describe_throw(interpreter::abrupt_value(a)),

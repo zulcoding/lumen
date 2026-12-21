@@ -44,9 +44,13 @@ engine.collect_garbage();                // cycle collector, reclaimed count
   process isolation.
 - **GC:** the cycle collector exists (trial deletion, auto past 100k live
   objects, `MAX_LIVE` 3M objects — a count, not bytes). `collect_garbage()`
-  runs it on demand; `Engine` drop collects too, so cycles below the trigger
-  do not leak until process exit. Freed objects may not return RSS to the
-  OS (allocator retention) — measure plateau, do not assume.
+  runs it on demand; `Engine` drop collects too. Qualified: collect-on-drop
+  reclaims unreachable cycles at drop time only — it is **not** realm
+  teardown (roots such as globals/closures/events/jobs are not proven
+  released while the engine lives), and freed objects may not return RSS
+  to the OS (allocator retention). Hosts must measure an RSS plateau over
+  repeated recycle cycles, or use process recycle, before claiming
+  teardown. Realm-teardown proof remains Phase 2.
 
 ## Not yet (Phase 2)
 
