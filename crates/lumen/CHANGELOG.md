@@ -7,6 +7,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.9](https://github.com/lucid-softworks/lumen/compare/v0.1.8...v0.1.9) - 2026-12-21
+
+### Added
+
+- *(cli)* install npm packages from a shared content-addressed store ([#146](https://github.com/lucid-softworks/lumen/pull/146))
+
+### Fixed
+
+- *(lumen)* skip singleton sort access and recheck typed array deletions ([#159](https://github.com/lucid-softworks/lumen/pull/159))
+- *(runtime)* strip TypeScript types when loading ES modules ([#149](https://github.com/lucid-softworks/lumen/pull/149))
+- *(lumen)* propagate RegExp exhaustion across a complete search ([#156](https://github.com/lucid-softworks/lumen/pull/156))
+- *(lumen)* bound RegExp nesting and aggregate compiler work ([#155](https://github.com/lucid-softworks/lumen/pull/155))
+- *(lumen)* saturate decimal RegExp escapes before capture lookup ([#154](https://github.com/lucid-softworks/lumen/pull/154))
+- *(lumen)* parse slashes, nested function bodies and object rest in context ([#148](https://github.com/lucid-softworks/lumen/pull/148))
+- *(lumen)* restore regex captures on backtracking and validate quantifiers ([#147](https://github.com/lucid-softworks/lumen/pull/147))
+- *(lumen)* check live Set membership in isDisjointFrom ([#144](https://github.com/lucid-softworks/lumen/pull/144))
+- *(lumen)* reclaim cycles through proxy targets and handlers ([#140](https://github.com/lucid-softworks/lumen/pull/140))
+
+### Other
+
+- *(lumen)* run sync generators on the bytecode VM ([#163](https://github.com/lucid-softworks/lumen/pull/163))
+- *(lumen)* shift push-built arrays without the generic path ([#164](https://github.com/lucid-softworks/lumen/pull/164))
+- *(zlib)* accelerate synchronous DEFLATE codecs and validate stream checksums ([#161](https://github.com/lucid-softworks/lumen/pull/161))
+- *(lumen)* reuse merge sort scratch space and streamline typed array comparisons ([#160](https://github.com/lucid-softworks/lumen/pull/160))
+- *(lumen)* run RegExp backtracking on a bounded heap stack ([#157](https://github.com/lucid-softworks/lumen/pull/157))
+- *(lumen)* speed up object enumeration, dense iteration and record allocation ([#138](https://github.com/lucid-softworks/lumen/pull/138))
+
 ## [0.1.8](https://github.com/lucid-softworks/lumen/compare/v0.1.7...v0.1.8) - 2026-12-20
 
 ### Fixed
